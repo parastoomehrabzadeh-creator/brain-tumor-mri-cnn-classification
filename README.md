@@ -60,7 +60,7 @@ This project demonstrates a practical deep-learning workflow for medical image c
 
 The original MRI dataset is not included in this repository due to file size limitations and course data-sharing restrictions.
 
-Dataset source and license: _to be added_.
+Dataset source: provided as part of a university course. Its size and class structure resemble the public Kaggle "Brain Tumor MRI Dataset" by Masoud Nickparvar (https://www.kaggle.com/datasets/masoudnickparvar/brain-tumor-mri-dataset), but the origin has not been confirmed. Dataset license: not confirmed.
 
 The project expects the dataset to be placed locally in the following structure:
 
@@ -204,7 +204,16 @@ Both models were trained with the current code, one after the other, with identi
 | A: all training images | 5712 | 24 (early stopping) | 19 | 28 min |
 | B: `--remove-test-duplicates` | 4906 (806 removed) | 30 (maximum reached) | 25 | 31 min |
 
-Both runs evaluate the full, unchanged test set, plus three subsets (see "Data Leakage Between Training and Testing").
+Both runs evaluate the full, unchanged test set, plus three subsets (see "Data Leakage Between Training and Testing"). No single number below is the model's "real" accuracy. Read all subsets together, along with the limitations further down.
+
+All subsets side by side (A = all training images, B = `--remove-test-duplicates`):
+
+| Test subset | Images | Accuracy A | Accuracy B | Macro F1 A | Macro F1 B | Meningioma sensitivity A | Meningioma sensitivity B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| All test | 1311 | 0.9382 | 0.8734 | 0.9356 | 0.8688 | 0.8824 | 0.6503 |
+| Has a duplicate in Training | 477 | 0.9644 | 0.7715 | 0.7233 | 0.3693 | 0.8532 | 0.2110 |
+| No duplicate in Training | 834 | 0.9233 | 0.9317 | 0.9083 | 0.9209 | 0.8985 | 0.8934 |
+| Unique test images | 1175 | 0.9319 | 0.8698 | 0.9316 | 0.8656 | 0.8810 | 0.6633 |
 
 **Run A: all training images**
 
@@ -246,13 +255,42 @@ Confusion matrix on the full test set, run B:
 
 ### How to read these results
 
-- On the 834 test images that have no duplicate in Training, both runs score about the same: accuracy 0.9233 for A and 0.9317 for B. This subset is the best available estimate of performance on unseen images.
-- Most of the drop of run B on the full test set comes from the test images that have a duplicate in Training. On that subset, accuracy falls from 0.9644 to 0.7715. Meningioma sensitivity there falls from 0.8532 to 0.2110, and run B labels 77 meningioma test images as notumor (run A: 26).
-- In run A, the higher accuracy on the duplicated images (0.9644 vs 0.9233) comes mostly from the mix of classes: 363 of those 477 images are notumor. Per class, run A did not score higher on the duplicated images.
+- The full test set and the unique test images give similar results within each run: 0.9382 and 0.9319 for A, 0.8734 and 0.8698 for B.
+- On the 834 test images without a duplicate in Training, A and B score about the same: 0.9233 and 0.9317. Do not read this subset alone as the model's accuracy on new images. Its class mix is very different from the full test set (only 42 notumor images, against 405 in the full test set), and the image-source effect described below means some kinds of images are barely represented in it.
+- Most of run B's drop on the full test set comes from the 477 test images with a duplicate in Training. On that subset, accuracy falls from 0.9644 (A) to 0.7715 (B).
+- In that subset, run B finds only 23 of the 109 meningioma images (sensitivity 0.2110; run A: 93 of 109, 0.8532). It predicts 71 of the other 86 as notumor and 15 as pituitary. Across the full test set, run B predicts notumor for 77 of the 306 meningioma images (run A: 26).
+- In run A, the higher accuracy on the duplicated images (0.9644 vs 0.9233) comes mostly from the class mix: 363 of those 477 images are notumor. Per class, run A did not score higher on the duplicated images.
+
+### Image source: the drop is probably not only leakage
+
+The images seem to come from more than one source. Image size and brightness differ strongly between groups (brightness = mean grayscale pixel value, 0–255):
+
+| Images | Count | 512×512 | Mean brightness |
+|---|---:|---:|---:|
+| Test meningioma with a duplicate in Training | 109 | 1 | 73.34 |
+| Test meningioma without a duplicate in Training | 197 | 187 | 40.88 |
+| Test notumor with a duplicate in Training | 363 | 3 | 58.07 |
+| Test notumor without a duplicate in Training | 42 | 0 | 67.79 |
+| Test glioma (none have a duplicate) | 300 | 300 | 34.01 |
+| Test pituitary (all) | 300 | 296 | 47.52 |
+
+In the training set, glioma, pituitary and most meningioma images are 512×512, while notumor is almost entirely other sizes:
+
+| Training class | 512×512 (A) | Other sizes (A) | 512×512 (B) | Other sizes (B) |
+|---|---:|---:|---:|---:|
+| glioma | 1321 | 0 | 1321 | 0 |
+| meningioma | 1199 | 140 | 1198 | 31 |
+| notumor | 17 | 1578 | 8 | 898 |
+| pituitary | 1418 | 39 | 1411 | 39 |
+
+The 109 duplicated meningioma test images look like the notumor images (other sizes, brighter), not like the other meningioma. Removing duplicates cut the meningioma training images of this kind from 140 to 31. Run B then labelled most of those test images as notumor.
+
+This suggests that the model partly relies on image-source features (size before resizing, brightness, acquisition style), not only on tumor appearance. So the drop in run B is probably not caused only by data leakage. It also reflects fewer training examples from that source. These measurements show an association, not a proven cause.
 
 ### Limitations
 
 - **Only one seed (20) was run.** Differences of about 0.01 may be noise.
+- **Image source is mixed up with class.** Notumor images come mostly from a different source than the other classes, so the model may partly learn the source instead of the tumor (see "Image source" above). Neither run controls for this.
 - **Run B changes several things at once,** not only the leakage:
   - training images that duplicate test images are removed;
   - the training set is smaller (4906 vs 5712 images);
@@ -340,7 +378,7 @@ Besides the whole test set, `metrics.json` and `results/subset_metrics.csv` repo
 - `test_without_train_duplicate`: the 834 test images without one
 - `test_unique`: one image from each near-duplicate group inside Testing (1175 images)
 
-The `test_without_train_duplicate` subset is the closest estimate of performance on unseen images.
+Read the subsets together. Each one has a different class mix and a different mix of image sources, so none of them alone is a reliable estimate of performance on new images.
 
 ## Evaluation Metrics
 
@@ -376,6 +414,7 @@ Possible next steps include:
 - Improving class imbalance handling
 - Adding a lightweight demo dataset if redistribution is allowed
 - Repeating both runs with several seeds to measure run-to-run variation
+- Checking how much the model depends on image source, for example by reporting results per source or by reducing size and brightness differences before training
 - Separating the effect of leakage from the smaller, less balanced training set (for example, by removing the same number of random non-duplicate images)
 - Building a test set with patient-level separation, if patient identifiers become available
 
