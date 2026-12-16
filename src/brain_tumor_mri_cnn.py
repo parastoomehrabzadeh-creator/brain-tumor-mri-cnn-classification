@@ -25,6 +25,12 @@ data/
 
 The dataset is not included in this repository because of file-size and
 data-sharing restrictions.
+
+Data leakage: the Training and Testing folders of this dataset share exact and
+near-duplicate images (see src/find_duplicates.py). Near-duplicate training
+images are always kept in the same train/validation subset. Pass
+--remove-test-duplicates to also drop every training image that duplicates a
+test image; the test set is never modified.
 """
 
 from __future__ import annotations
@@ -32,8 +38,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -48,53 +55,81 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
 )
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedGroupKFold
 from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint, TensorBoard
 from tensorflow.keras.layers import Conv2D, Dense, Dropout, Flatten, MaxPooling2D
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.optimizers import Adamax
 from tensorflow.keras.preprocessing.image import ImageDataGenerator
 
-
-VALID_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
+from find_duplicates import DEFAULT_THRESHOLD, DEFAULT_THUMB_SIZE, analyze, list_images, summarize
 
 
 def set_reproducibility(seed: int = 20) -> None:
-    """Set random seeds for more reproducible experiments."""
+    """
+    Seed Python, NumPy and TensorFlow.
+
+    Some TensorFlow ops are still non-deterministic on GPU, so runs can
+    differ slightly between machines.
+    """
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    random.seed(seed)
     np.random.seed(seed)
-    tf.random.set_seed(seed)
+    tf.keras.utils.set_random_seed(seed)
 
 
-def build_dataframe(data_dir: Path) -> pd.DataFrame:
-    """Create a dataframe with image paths and class labels."""
-    rows: List[Dict[str, str]] = []
+def build_dataframe(data_dir: Path) -> Tuple[pd.DataFrame, List[str]]:
+    """
+    Create a dataframe with image paths and class labels.
 
-    if not data_dir.exists():
-        raise FileNotFoundError(f"Directory not found: {data_dir}")
-
-    for class_dir in sorted(data_dir.iterdir()):
-        if not class_dir.is_dir():
-            continue
-
-        label = class_dir.name
-
-        for image_path in sorted(class_dir.iterdir()):
-            if image_path.suffix.lower() not in VALID_EXTENSIONS:
-                continue
-
-            rows.append(
-                {
-                    "image_path": str(image_path),
-                    "label": label,
-                }
-            )
-
-    df = pd.DataFrame(rows)
+    Empty files and files with an unsupported extension are skipped and
+    returned separately.
+    """
+    items, skipped = list_images(data_dir)
+    df = pd.DataFrame(items, columns=["image_path", "label"])
 
     if df.empty:
         raise ValueError(f"No valid image files were found in {data_dir}")
 
-    return df
+    return df, skipped
+
+
+def resolve_class_names(train_df: pd.DataFrame, test_df: pd.DataFrame) -> List[str]:
+    """
+    Return the sorted class names and make sure train and test use the same set,
+    so class indices mean the same thing in both.
+    """
+    train_classes = sorted(train_df["label"].unique())
+    test_classes = sorted(test_df["label"].unique())
+
+    if train_classes != test_classes:
+        raise ValueError(
+            "Training and test sets have different classes: "
+            f"train={train_classes}, test={test_classes}"
+        )
+
+    return train_classes
+
+
+def grouped_validation_split(
+    df: pd.DataFrame,
+    groups: List[int],
+    validation_size: float,
+    seed: int,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Stratified train/validation split that keeps every near-duplicate group
+    in one subset.
+    """
+    n_splits = max(2, int(round(1.0 / validation_size)))
+    splitter = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    train_idx, valid_idx = next(splitter.split(df, df["label"], groups=groups))
+
+    train_groups = {groups[i] for i in train_idx}
+    if any(groups[i] in train_groups for i in valid_idx):
+        raise RuntimeError("A near-duplicate group was split between train and validation.")
+
+    return df.iloc[train_idx].reset_index(drop=True), df.iloc[valid_idx].reset_index(drop=True)
 
 
 def verify_images(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
@@ -127,8 +162,10 @@ def create_generators(
     test_df: pd.DataFrame,
     image_size: Tuple[int, int],
     batch_size: int,
+    class_names: List[str],
+    seed: int,
 ) -> Tuple[tf.keras.preprocessing.image.DataFrameIterator, ...]:
-    """Create Keras image data generators."""
+    """Create Keras image data generators that share one fixed class order."""
     train_datagen = ImageDataGenerator(
         rescale=1.0 / 255.0,
         rotation_range=10,
@@ -147,7 +184,9 @@ def create_generators(
         target_size=image_size,
         batch_size=batch_size,
         class_mode="categorical",
+        classes=class_names,
         shuffle=True,
+        seed=seed,
     )
 
     valid_gen = eval_datagen.flow_from_dataframe(
@@ -157,6 +196,7 @@ def create_generators(
         target_size=image_size,
         batch_size=batch_size,
         class_mode="categorical",
+        classes=class_names,
         shuffle=False,
     )
 
@@ -167,8 +207,15 @@ def create_generators(
         target_size=image_size,
         batch_size=batch_size,
         class_mode="categorical",
+        classes=class_names,
         shuffle=False,
     )
+
+    for gen in (valid_gen, test_gen):
+        if gen.class_indices != train_gen.class_indices:
+            raise ValueError(
+                f"Class indices differ: train={train_gen.class_indices}, other={gen.class_indices}"
+            )
 
     return train_gen, valid_gen, test_gen
 
@@ -198,6 +245,8 @@ def build_custom_cnn(input_shape: Tuple[int, int, int], num_classes: int) -> tf.
         loss="categorical_crossentropy",
         metrics=[
             "accuracy",
+            # Micro-averaged over the one-hot outputs at a 0.5 threshold; not
+            # the same as the macro precision/recall reported on the test set.
             tf.keras.metrics.Precision(name="precision"),
             tf.keras.metrics.Recall(name="recall"),
         ],
@@ -274,13 +323,13 @@ def save_training_curves(history: tf.keras.callbacks.History, output_path: Path)
 
     axes[1, 0].plot(epochs, history_dict["precision"], label="Training precision")
     axes[1, 0].plot(epochs, history_dict["val_precision"], label="Validation precision")
-    axes[1, 0].set_title("Precision")
+    axes[1, 0].set_title("Precision (micro, threshold 0.5)")
     axes[1, 0].set_xlabel("Epoch")
     axes[1, 0].legend()
 
     axes[1, 1].plot(epochs, history_dict["recall"], label="Training recall")
     axes[1, 1].plot(epochs, history_dict["val_recall"], label="Validation recall")
-    axes[1, 1].set_title("Recall")
+    axes[1, 1].set_title("Recall (micro, threshold 0.5)")
     axes[1, 1].set_xlabel("Epoch")
     axes[1, 1].legend()
 
@@ -290,39 +339,38 @@ def save_training_curves(history: tf.keras.callbacks.History, output_path: Path)
     plt.close(fig)
 
 
-def evaluate_model(
-    model: tf.keras.Model,
-    test_gen: tf.keras.preprocessing.image.DataFrameIterator,
-    output_dir: Path,
+def compute_metrics(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    class_names: List[str],
 ) -> Dict[str, object]:
-    """Evaluate the model and save reports."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    predictions = model.predict(test_gen)
-    y_pred = np.argmax(predictions, axis=1)
-    y_true = test_gen.classes
-
-    idx_to_class = {v: k for k, v in test_gen.class_indices.items()}
-    class_names = [idx_to_class[i] for i in range(len(idx_to_class))]
-
-    cm = confusion_matrix(y_true, y_pred)
+    """Accuracy, macro scores, confusion matrix and per-class metrics."""
+    # Fix the label list so a class that is never predicted still gets a row/column.
+    labels = list(range(len(class_names)))
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
     one_vs_rest = compute_multiclass_specificity(cm)
 
     report_dict = classification_report(
         y_true,
         y_pred,
+        labels=labels,
         target_names=class_names,
         output_dict=True,
+        zero_division=0,
     )
 
-    metrics = {
-        "accuracy": float(accuracy_score(y_true, y_pred)),
-        "precision_macro": float(precision_score(y_true, y_pred, average="macro")),
-        "recall_macro": float(recall_score(y_true, y_pred, average="macro")),
-        "f1_macro": float(f1_score(y_true, y_pred, average="macro")),
+    return {
+        "n_images": int(len(y_true)),
+        "accuracy": float(accuracy_score(y_true, y_pred)) if len(y_true) else float("nan"),
+        "precision_macro": float(precision_score(y_true, y_pred, labels=labels, average="macro", zero_division=0)),
+        "recall_macro": float(recall_score(y_true, y_pred, labels=labels, average="macro", zero_division=0)),
+        "f1_macro": float(f1_score(y_true, y_pred, labels=labels, average="macro", zero_division=0)),
         "class_order": class_names,
         "confusion_matrix": cm.tolist(),
         "classification_report": report_dict,
+        "per_class_support": {
+            cls: int(value) for cls, value in zip(class_names, cm.sum(axis=1))
+        },
         "per_class_sensitivity": {
             cls: float(value)
             for cls, value in zip(class_names, one_vs_rest["sensitivity"])
@@ -333,11 +381,66 @@ def evaluate_model(
         },
     }
 
+
+def evaluate_model(
+    model: tf.keras.Model,
+    test_gen: tf.keras.preprocessing.image.DataFrameIterator,
+    output_dir: Path,
+    subsets: Optional[Dict[str, Set[str]]] = None,
+) -> Dict[str, object]:
+    """
+    Evaluate the model on the whole test set and save reports.
+
+    ``subsets`` maps a subset name to a set of test image paths. Each subset
+    is also evaluated on its own (with per-class metrics) and written to
+    ``subset_metrics.csv``.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    predictions = model.predict(test_gen)
+    y_pred = np.argmax(predictions, axis=1)
+    y_true = np.asarray(test_gen.classes)
+
+    idx_to_class = {v: k for k, v in test_gen.class_indices.items()}
+    class_names = [idx_to_class[i] for i in range(len(idx_to_class))]
+
+    metrics = compute_metrics(y_true, y_pred, class_names)
+    cm = np.asarray(metrics["confusion_matrix"])
+
+    subset_rows = []
+    if subsets:
+        filepaths = [os.path.normpath(p) for p in test_gen.filepaths]
+        metrics["subsets"] = {}
+        for name, paths in subsets.items():
+            wanted = {os.path.normpath(p) for p in paths}
+            mask = np.array([p in wanted for p in filepaths], dtype=bool)
+            sub = compute_metrics(y_true[mask], y_pred[mask], class_names)
+            metrics["subsets"][name] = sub
+            for cls in class_names:
+                rep = sub["classification_report"][cls]
+                subset_rows.append(
+                    {
+                        "subset": name,
+                        "class": cls,
+                        "n_images": sub["per_class_support"][cls],
+                        "sensitivity": sub["per_class_sensitivity"][cls],
+                        "specificity": sub["per_class_specificity"][cls],
+                        "precision": rep["precision"],
+                        "f1": rep["f1-score"],
+                        "subset_accuracy": sub["accuracy"],
+                        "subset_n_images": sub["n_images"],
+                    }
+                )
+
     (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     pd.DataFrame(cm, index=class_names, columns=class_names).to_csv(
         output_dir / "confusion_matrix.csv"
     )
-    pd.DataFrame(report_dict).transpose().to_csv(output_dir / "classification_report.csv")
+    pd.DataFrame(metrics["classification_report"]).transpose().to_csv(
+        output_dir / "classification_report.csv"
+    )
+    if subset_rows:
+        pd.DataFrame(subset_rows).to_csv(output_dir / "subset_metrics.csv", index=False)
     save_confusion_matrix_plot(cm, class_names, output_dir / "confusion_matrix.png")
 
     return metrics
@@ -358,6 +461,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--image-size", type=int, default=128)
     parser.add_argument("--validation-size", type=float, default=0.10)
     parser.add_argument("--seed", type=int, default=20)
+    parser.add_argument(
+        "--remove-test-duplicates",
+        action="store_true",
+        help="Drop training images that are exact or near duplicates of any test image.",
+    )
+    parser.add_argument(
+        "--duplicate-threshold",
+        type=float,
+        default=DEFAULT_THRESHOLD,
+        help="Normalized-correlation threshold on 64x64 grayscale thumbnails.",
+    )
 
     return parser.parse_args()
 
@@ -370,14 +484,16 @@ def main() -> None:
     args.model_dir.mkdir(parents=True, exist_ok=True)
     args.log_dir.mkdir(parents=True, exist_ok=True)
 
-    train_df = build_dataframe(args.train_dir)
-    test_df = build_dataframe(args.test_dir)
+    train_df, skipped_train = build_dataframe(args.train_dir)
+    test_df, skipped_test = build_dataframe(args.test_dir)
 
     train_df, invalid_train = verify_images(train_df)
     test_df, invalid_test = verify_images(test_df)
 
-    if invalid_train or invalid_test:
+    if invalid_train or invalid_test or skipped_train or skipped_test:
         invalid_report = {
+            "skipped_train_files": skipped_train,
+            "skipped_test_files": skipped_test,
             "invalid_train_files": invalid_train,
             "invalid_test_files": invalid_test,
         }
@@ -386,11 +502,45 @@ def main() -> None:
             encoding="utf-8",
         )
 
-    train_df_final, valid_df = train_test_split(
-        train_df,
-        test_size=args.validation_size,
-        random_state=args.seed,
-        stratify=train_df["label"],
+    class_names = resolve_class_names(train_df, test_df)
+
+    # Find train/test duplicates and near-duplicate groups inside the training set.
+    leakage = analyze(
+        list(train_df.itertuples(index=False, name=None)),
+        list(test_df.itertuples(index=False, name=None)),
+        threshold=args.duplicate_threshold,
+        thumb_size=DEFAULT_THUMB_SIZE,
+    )
+    leakage_summary = summarize(leakage, skipped_train, skipped_test)
+    leaked_test = {leakage.test.paths[j] for j in leakage.test_indices_near}
+    test_subsets = {
+        "test_with_train_duplicate": leaked_test,
+        "test_without_train_duplicate": set(leakage.test.paths) - leaked_test,
+        "test_unique": {leakage.test.paths[j] for j in leakage.test_indices_unique},
+    }
+    # analyze() reads the same rows in the same order; keep them aligned.
+    train_df = pd.DataFrame(
+        {"image_path": leakage.train.paths, "label": leakage.train.labels}
+    )
+    groups = list(leakage.train_groups)
+
+    if args.remove_test_duplicates:
+        drop = set(leakage.train_indices_to_drop)
+        keep = [i for i in range(len(train_df)) if i not in drop]
+        train_df = train_df.iloc[keep].reset_index(drop=True)
+        groups = [groups[i] for i in keep]
+        leakage_summary["train_images_removed"] = len(drop)
+    else:
+        leakage_summary["train_images_removed"] = 0
+
+    leakage_summary["train_images_used"] = len(train_df)
+    (args.output_dir / "leakage_summary.json").write_text(
+        json.dumps(leakage_summary, indent=2), encoding="utf-8"
+    )
+    print(json.dumps(leakage_summary, indent=2))
+
+    train_df_final, valid_df = grouped_validation_split(
+        train_df, groups, args.validation_size, args.seed
     )
 
     image_size = (args.image_size, args.image_size)
@@ -401,6 +551,8 @@ def main() -> None:
         test_df=test_df,
         image_size=image_size,
         batch_size=args.batch_size,
+        class_names=class_names,
+        seed=args.seed,
     )
 
     num_classes = len(train_gen.class_indices)
@@ -437,7 +589,13 @@ def main() -> None:
     model.save(args.model_dir / "final_brain_tumor_cnn.keras")
     save_training_curves(history, args.output_dir / "training_curves.png")
 
-    metrics = evaluate_model(model, test_gen, args.output_dir)
+    # Evaluate the best checkpoint (lowest val_loss) explicitly. Keras 3 already
+    # restores the best weights at the end of training, but Keras 2 (TF <= 2.15)
+    # only does so when early stopping actually triggers.
+    if checkpoint_path.exists():
+        model = tf.keras.models.load_model(checkpoint_path)
+
+    metrics = evaluate_model(model, test_gen, args.output_dir, subsets=test_subsets)
 
     print(json.dumps(metrics, indent=2))
 
